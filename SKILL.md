@@ -1,874 +1,228 @@
 ---
 name: codex-git-workflow
-description: Use when OpenClaw must invoke Codex for non-trivial code changes, reviews, or repository modifications, especially on Windows nodes with prompt-file, background-run, and cross-shell execution constraints.
+description: Use when OpenClaw must invoke Codex for non-trivial code changes, reviews, or repository modifications, especially on Windows nodes with prompt-file creation, background execution, and cross-shell command constraints.
 ---
 
 # Codex Task Workflow Skill
 
-Use this skill whenever OpenClaw handles a non-trivial code change with Codex.
+适用于 OpenClaw 需要调用真实 `codex` CLI 处理非简单代码任务的场景。
 
-This skill combines:
+核心原则：
 
-* Git branch workflow
-* Codex implementation workflow
-* Windows Node Codex execution rules
-* background logging and polling
-* validation and commit workflow
-* PR creation
-* Codex review
-* human approval before review fixes
+* OpenClaw 负责编排，不代替 Codex 写代码
+* Codex 负责实现与 review
+* Windows 节点默认采用“PowerShell 写文件，cmd 重定向执行，后台运行”路径
+* 任务完成不以 Codex 退出为准，而以 diff、验证、提交、review 状态为准
 
-OpenClaw is the orchestrator.
+## 1. 何时使用
 
-Codex CLI is the implementation and review agent.
+用于以下非简单任务：
 
-OpenClaw must invoke the real `codex` CLI binary when the user explicitly asks to use Codex.
+* 源码修改
+* 测试修改
+* 构建或 CI 配置修改
+* 多文件文档修改
+* Bug 修复
+* 功能开发
+* 重构
+* 仓库级分析后再修改
+* 用户明确要求“用 Codex 实现 / 修改 / review”
 
-OpenClaw must not replace Codex with an internal subagent or perform the coding task itself.
+纯只读问答可不使用此 skill。
 
----
+## 2. 角色分工
 
-## 1. Trigger conditions
+OpenClaw 负责：
 
-Use this skill for non-trivial code changes, including:
+* 检查仓库状态
+* 创建分支
+* 生成 prompt
+* 启动 Codex
+* 轮询日志
+* 检查 diff 和验证结果
+* 提交、推送、建 PR
+* 汇总最终状态
 
-* source code changes
-* test changes
-* build or CI configuration changes
-* multi-file documentation changes
-* bug fixes
-* feature implementation
-* refactoring
-* repository-level analysis followed by modification
-* any task where the user explicitly asks Codex to implement, modify, fix, or review code
+Codex 负责：
 
-For trivial read-only questions, this skill is not required.
+* 写代码
+* 做代码 review
+* 修 bug
+* 运行必要检查
 
----
+OpenClaw 不得在用户明确要求使用 Codex 时，用内部 agent 代替 `codex` CLI。
 
-## 2. Role split
+## 3. 核心流程
 
-OpenClaw is responsible for:
+1. 检查仓库状态：`git branch --show-current`、`git status --short`
+2. 若有未知脏改动，先停下并问用户
+3. 创建任务分支
+4. 生成 Codex prompt
+5. 启动 Codex
+6. 轮询日志与完成标记
+7. 检查 `git status`、`git diff`、验证结果
+8. 提交、推送、PR、review、最终汇总
 
-* deciding the workflow
-* checking repository status
-* preparing prompts
-* starting Codex CLI
-* reading Codex logs
-* polling task completion
-* inspecting repository changes
-* checking validation results
-* committing changes
-* pushing branches
-* creating PRs
-* summarizing final status
+## 4. 分支与仓库规则
 
-Codex CLI is responsible for:
+仓库根目录优先级：
 
-* code writing
-* code review
-* bug fixing
-* repository-level analysis
-* test-driven implementation when applicable
+1. `$env:OPENCLAW_REPO`
+2. `git rev-parse --show-toplevel`
+3. 当前目录
 
-OpenClaw must not claim a task is complete merely because Codex finished running.
+分支规则：
 
-A task is complete only after branch state, diff, validation result, commit, PR, and review status have been checked and summarized.
+* 非简单任务必须新建分支
+* 分支名短、小写、任务导向
+* 推荐前缀：`codex/`
+* 不要直接在主分支上做非简单修改
 
----
+## 5. Windows 节点执行模型
 
-## 3. Repository path rule
+Windows 节点上，默认采用下面这条稳定路径：
 
-Do not hardcode project paths such as:
+1. 用 PowerShell 构造目录和 prompt 文件
+2. prompt 内容用 Base64 UTF-8 传输
+3. 用 `[System.IO.File]::WriteAllBytes(...)` 落盘
+4. 用 `cmd.exe` 的 `< prompt.txt` 把文件重定向给 `codex exec`
+5. 长任务默认后台运行
 
-```powershell
-E:\leecode
-```
+一句话记忆：
 
-OpenClaw must determine the repository root dynamically.
+* 写文件用 PowerShell
+* 喂给 Codex 用 `cmd`
 
-Preferred order:
+## 6. Windows 节点硬规则
 
-1. Use `$env:OPENCLAW_REPO` if it is set.
-2. Otherwise use `git rev-parse --show-toplevel`.
-3. Otherwise use the current working directory.
+必须：
 
-PowerShell pattern:
+* 用 `Set-Location -LiteralPath $repo`
+* prompt 文件写到 `<repo>\.clawdbot\prompts\`
+* 日志写到 `<repo>\.clawdbot\logs\`
+* prompt 使用 Base64 UTF-8 + `WriteAllBytes`
+* `codex exec` 用 `cmd /d` 加输入重定向
+* `codex exec`、`codex review` 默认首发后台运行
 
-```powershell
-$repo = $env:OPENCLAW_REPO
+不要：
 
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = git rev-parse --show-toplevel 2>$null
-}
+* 不要把自然语言 prompt 直接作为 `codex exec` 命令行参数
+* 不要把 prompt 放在 WSL 再拷到 Windows 仓库
+* 不要用 `type`、`more` 预览 prompt
+* 不要在 Windows 远程 exec 里依赖 PowerShell 管道给 `codex exec` 喂 stdin
+* 不要先同步跑 `codex exec`，等超时后再改后台
+* 不要把 `TIMEOUT: node invoke timed out` 当成任务失败
 
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = (Get-Location).Path
-}
-
-$repo = (Resolve-Path -LiteralPath $repo).Path
-Set-Location -LiteralPath $repo
-```
-
----
-
-## 4. Check repository state before starting
-
-Before starting a Codex implementation task, OpenClaw must inspect the repository:
-
-```bash
-git branch --show-current
-git status --short
-```
-
-If there are unexpected uncommitted changes, OpenClaw must stop and ask the user unless the user explicitly allowed continuing.
-
-Do not start a new Codex implementation task on top of unknown dirty changes.
-
-Ignored temporary files must not be treated as project changes.
-
----
-
-## 5. Create a dedicated task branch
-
-For non-trivial code changes, OpenClaw must create a dedicated branch.
-
-Example branch names:
-
-```bash
-git checkout -b codex/fix-short-description
-git checkout -b codex/update-readme
-git checkout -b codex/review-fix-issue-123
-```
-
-Branch names should be:
-
-* short
-* lowercase
-* task-specific
-* prefixed with `codex/`
-
-Do not modify the main branch directly for non-trivial Codex tasks.
-
----
-
-## 6. Windows Node PowerShell rules
-
-When running on a Windows Node, OpenClaw must use PowerShell as the command shell for Codex-related tasks.
-
-Use:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "<script body>"
-```
-
-OpenClaw must follow these hard rules:
-
-* use `Set-Location -LiteralPath $repo`, not `cd /d`
-* create prompt files directly inside the Windows repository
-* use an explicit UTF-8 write method for prompt files
-* do not use `cmd.exe` for prompt creation or prompt copying
-* do not use `type`, `more`, or other `cmd.exe` text commands to preview prompt files
-* do not use PowerShell pipelines in Windows Node remote exec command strings unless unavoidable
-* do not mix WSL prompt files with Windows repository paths unless the user explicitly requests it
-
-Do not rely on console encoding settings such as:
-
-```powershell
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-```
-
-This may fail in Constrained Language Mode and does not guarantee prompt file correctness.
-
-If console code page setup is needed, prefer:
-
-```powershell
-chcp 65001 > $null
-```
-
-Prompt correctness must come from explicit UTF-8 file I/O, not from terminal settings.
-
-Windows Node remote exec may parse shell metacharacters before PowerShell receives the command body.
-
-Treat these as high-risk inside remote exec command strings:
+高风险 shell 元字符：
 
 * `|`
 * `>`
 * `<`
 * `&`
 
-Prefer simple statements and direct assignments over shell-style composition.
+远程 exec 可能在 PowerShell 接手前就先解析它们，因此应尽量减少复杂 shell 组合。
 
-For Windows Node, the most stable split is:
+## 7. Prompt 规则
 
-* use PowerShell for Base64 prompt-file creation
-* use `cmd.exe` redirection for feeding the prompt file into `codex exec`
+Windows 节点正式路径：
 
-Codex temporary files must live inside the Windows repository:
-
-```text
-<repo>\.clawdbot\prompts\
-<repo>\.clawdbot\logs\
-```
-
-
-## 7. Codex prompt creation and passing rule
-
-On Windows Node, OpenClaw must use one allowed prompt path only:
-
-1. create the prompt file inside `<repo>\.clawdbot\prompts\`
-2. write it with explicit UTF-8 bytes
-3. invoke `codex exec` by redirecting the prompt file with `cmd.exe`
-4. keep prompt transport byte-stable end to end
-
-For Windows Node production use, OpenClaw should treat this as the default path:
-
-* Base64 UTF-8 payload
-* `[System.IO.File]::WriteAllBytes(...)`
-* `cmd /d` plus `< prompt.txt` redirection into `codex exec`
-
-If the Windows exec layer returns an error such as:
-
-```text
-Command denied by exec policy: Shell wrapper payload was empty
-```
-
-OpenClaw must treat that as a wrapper-construction failure, not as a Codex failure and not as a prompt-encoding verdict.
-
-In that case OpenClaw must:
-
-1. stop the current attempt
-2. rebuild the PowerShell wrapper payload so the script body is non-empty
-3. verify the final wrapper command string before invoking the Windows node again
-4. retry with the same PowerShell-based flow
-
-OpenClaw must not fall back to `type` or raw command-line prompt arguments after this error.
-
-OpenClaw must also avoid PowerShell pipeline-based helper patterns in remote exec payloads when a direct statement can do the same job.
-
-Do not pass natural language prompts directly as command-line arguments to `codex exec`.
-
-Do not use:
-
-```powershell
-codex exec "Read easywrong.py and analyze the bug."
-```
-
-Do not use:
-
-```powershell
-codex exec Read easywrong.py and analyze the bug.
-```
-
-These forms may be broken by the Windows command layer and often fail with:
-
-```text
-unexpected argument 'easywrong.py' found
-unrecognized subcommand 'the'
-input is not valid UTF-8
-```
-
-Recommended production pattern:
-
-```powershell
-$promptFile = Join-Path $promptDir ($taskId + '.txt')
-$promptBase64 = '<base64-encoded UTF-8 prompt text>'
-$promptBytes = [Convert]::FromBase64String($promptBase64)
-[System.IO.File]::WriteAllBytes($promptFile, $promptBytes)
-```
-
-Then invoke Codex with `cmd.exe` redirection:
+* Base64 文本载荷
+* PowerShell 写入 `.clawdbot\prompts\<task>.txt`
+* `cmd /d` 执行：
 
 ```cmd
 cd /d E:\repo && codex exec -C E:\repo - < .clawdbot\prompts\task.txt 2>&1
 ```
 
-This avoids the unstable `PowerShell -Command ... | codex exec ...` path in Windows remote exec.
-
-PowerShell here-string plus `Set-Content -Encoding utf8` may be used only for simple local tests with short ASCII or short single-language text.
-
-Do not use here-string prompt creation as the default Windows Node production path.
-
-Simple test-only pattern:
+如果需要快速本地验证文件内容，可用 PowerShell 读取：
 
 ```powershell
-$promptFile = Join-Path $promptDir ($taskId + '.txt')
-
-Set-Content -LiteralPath $promptFile -Encoding utf8 -Value @'
-<put the full Codex prompt here>
-'@
-
-$promptText = Get-Content -Raw -Encoding UTF8 -LiteralPath $promptFile
-$promptText
+Get-Content -Raw -Encoding UTF8 -LiteralPath $promptFile
 ```
 
-This restriction is especially important when the prompt contains Chinese, Markdown, code blocks, shell commands, quotes, backticks, or multiline text.
+但如果远程 exec UI 显示中文乱码，而 `cmd` 重定向后 Codex 能正确收到内容，应以 Codex 的实际消费结果为准。
 
-In the `cmd.exe` execution form, the final `-` is still required. It tells `codex exec` to read the prompt from stdin.
+## 8. 后台运行规则
 
-For long-running tasks, this redirected-stdin pattern must be used inside the background runner script, not directly in a blocking node exec call.
-
-OpenClaw may verify the prompt file before starting Codex when encoding problems are suspected:
-
-```powershell
-Get-Content -Raw -Encoding UTF8 -LiteralPath $promptFile | Select-Object -First 1
-```
-
-Do not use:
-
-```cmd
-cd /d E:\repo && type .clawdbot\prompts\task.txt
-```
-
-`type` is a `cmd.exe` text display command and may use a different code path than the intended UTF-8 prompt transport path.
-
-Do not use:
-
-```powershell
-New-Item -ItemType Directory -Force -Path $promptDir | Out-Null
-```
-
-In Windows Node remote exec, the outer execution layer may parse `|` before PowerShell handles it, causing `Out-Null` to be treated as a separate command.
-
-Use one of these instead:
-
-```powershell
-$null = New-Item -ItemType Directory -Force -Path $promptDir
-```
-
-```powershell
-[void](New-Item -ItemType Directory -Force -Path $promptDir)
-```
-
-If the prompt preview is garbled, or if the Windows exec layer shows unstable parsing around PowerShell here-string content, OpenClaw must stop and recreate the prompt file using the default Base64 UTF-8 pattern.
-
-If Codex can correctly consume the prompt file through `cmd.exe` redirection, OpenClaw should trust that path over any garbled preview in the remote exec UI.
-
-
-## 8. Long-running Codex task rule
-
-Do not run long Codex commands synchronously through node exec.
-
-The following commands may take several minutes and must be started in the background when likely to exceed 120 seconds:
+以下任务默认后台运行：
 
 * `codex exec`
 * `codex review`
-* repository-level analysis
-* bug fixing
-* feature implementation
-* large refactors
+* 仓库级分析
+* Bug 修复
+* 功能实现
+* 大型重构
 
-On Windows Node, `codex exec` and `codex review` should be treated as background-first commands by default.
+后台运行最小要求：
 
-OpenClaw must not:
+1. 启动后台进程
+2. stdout/stderr 写入 `.clawdbot/logs/<task>.log`
+3. 结束后写 `.clawdbot/logs/<task>.done`
+4. 立即返回 `PID`、`REPO`、`LOG`、`DONE`
+5. 之后轮询 `LOG` 与 `DONE`
 
-* first run `codex exec` synchronously
-* wait for node invoke timeout
-* show that timeout as the primary result
-* only then switch to the background pattern
-
-OpenClaw must:
-
-1. Start Codex in the background.
-2. Write stdout and stderr to `.clawdbot/logs/<task_id>.log`.
-3. Create `.clawdbot/logs/<task_id>.done` after Codex exits.
-4. Return immediately with PID, REPO, LOG, and DONE.
-5. Poll the LOG and DONE paths.
-6. Never treat node invoke timeout alone as Codex failure.
-
-If a blocking node invoke returns an error such as:
+若出现：
 
 ```text
 TIMEOUT: node invoke timed out
 ```
 
-OpenClaw must treat that as workflow misuse for a long-running Codex task, not as a task failure.
+含义是“工作流用错了，不该阻塞运行”，不是“Codex 执行失败”。
 
-In that case OpenClaw must:
+正确处理：
 
-1. stop reporting the blocking timeout as the final outcome
-2. restart the task using the background pattern immediately
-3. return PID, REPO, LOG, and DONE to the user-facing workflow
-4. continue by polling LOG and DONE
+* 立即切后台
+* 返回 `PID / REPO / LOG / DONE`
+* 向用户报告“正在后台运行”
 
-OpenClaw should summarize the task as "running in background" rather than "failed" when the only problem was the blocking invoke timeout.
+## 9. Review 与修复
 
----
+如果 Codex review 发现问题，OpenClaw 必须先向用户汇总：
 
-## 9. Background Codex exec template
+* 问题是什么
+* 影响哪些文件或区域
+* 属于正确性、样式、测试还是可选改进
+* 是否建议修复
 
-Use this pattern for Codex code-writing, bug-fixing, code-analysis, or repository-level execution tasks.
+只有用户明确同意后，才能让 Codex 在当前分支继续修复。
 
-OpenClaw should run the following script body with:
+## 10. 完成标准
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "<script body>"
-```
+任务完成前，OpenClaw 必须检查：
 
-Script body:
+* `git status`
+* `git diff`
+* 变更是否只覆盖目标任务
+* 是否运行了验证命令
+* 是否还有未解决风险
 
-```powershell
-$taskId = '<task_id>'
-
-$repo = $env:OPENCLAW_REPO
-
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = git rev-parse --show-toplevel 2>$null
-}
-
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = (Get-Location).Path
-}
-
-$repo = (Resolve-Path -LiteralPath $repo).Path
-Set-Location -LiteralPath $repo
-
-$base = Join-Path $repo '.clawdbot'
-$logDir = Join-Path $base 'logs'
-$promptDir = Join-Path $base 'prompts'
-
-$null = New-Item -ItemType Directory -Force -Path $logDir
-$null = New-Item -ItemType Directory -Force -Path $promptDir
-
-$log = Join-Path $logDir ($taskId + '.log')
-$done = Join-Path $logDir ($taskId + '.done')
-$promptFile = Join-Path $promptDir ($taskId + '.txt')
-$runner = Join-Path $logDir ($taskId + '.ps1')
-
-Remove-Item $done -ErrorAction SilentlyContinue
-
-$promptBase64 = '<base64-encoded UTF-8 prompt text>'
-$promptBytes = [Convert]::FromBase64String($promptBase64)
-[System.IO.File]::WriteAllBytes($promptFile, $promptBytes)
-
-$runnerContent = @'
-param(
-  [Parameter(Mandatory=$true)]
-  [string]$Repo,
-
-  [Parameter(Mandatory=$true)]
-  [string]$PromptFile,
-
-  [Parameter(Mandatory=$true)]
-  [string]$Log,
-
-  [Parameter(Mandatory=$true)]
-  [string]$Done
-)
-
-Set-Location -LiteralPath $Repo
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_HTTP_PROXY)) {
-  $env:HTTP_PROXY = $env:OPENCLAW_HTTP_PROXY
-}
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_HTTPS_PROXY)) {
-  $env:HTTPS_PROXY = $env:OPENCLAW_HTTPS_PROXY
-}
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_ALL_PROXY)) {
-  $env:ALL_PROXY = $env:OPENCLAW_ALL_PROXY
-}
-
-$codexExitCode = 0
-
-try {
-  cmd.exe /d /c "cd /d $Repo && codex exec -C $Repo - < $PromptFile 2>&1" > $Log
-  $codexExitCode = $LASTEXITCODE
-} catch {
-  $_ | Out-File -FilePath $Log -Append -Encoding utf8
-  $codexExitCode = 1
-}
-
-Set-Content -LiteralPath $Done -Encoding ascii -Value ("exit=" + $codexExitCode)
-
-exit $codexExitCode
-'@
-
-Set-Content -LiteralPath $runner -Encoding utf8 -Value $runnerContent
-
-$p = Start-Process powershell.exe -ArgumentList @(
-  '-NoProfile',
-  '-ExecutionPolicy', 'Bypass',
-  '-File', $runner,
-  '-Repo', $repo,
-  '-PromptFile', $promptFile,
-  '-Log', $log,
-  '-Done', $done
-) -PassThru
-
-Write-Output 'Codex exec started in background.'
-Write-Output ('PID=' + $p.Id)
-Write-Output ('REPO=' + $repo)
-Write-Output ('LOG=' + $log)
-Write-Output ('DONE=' + $done)
-```
-
-After starting the background task, OpenClaw must poll the returned LOG and DONE paths.
-
-OpenClaw must not treat node exec timeout as Codex failure.
-
----
-
-## 10. Background Codex review template
-
-Use this pattern for Codex review tasks.
-
-OpenClaw should run the following script body with:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "<script body>"
-```
-
-Script body:
-
-```powershell
-$taskId = '<task_id>'
-
-$repo = $env:OPENCLAW_REPO
-
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = git rev-parse --show-toplevel 2>$null
-}
-
-if ([string]::IsNullOrWhiteSpace($repo)) {
-  $repo = (Get-Location).Path
-}
-
-$repo = (Resolve-Path -LiteralPath $repo).Path
-Set-Location -LiteralPath $repo
-
-$base = Join-Path $repo '.clawdbot'
-$logDir = Join-Path $base 'logs'
-
-$null = New-Item -ItemType Directory -Force -Path $logDir
-
-$log = Join-Path $logDir ($taskId + '.review.log')
-$done = Join-Path $logDir ($taskId + '.review.done')
-$runner = Join-Path $logDir ($taskId + '.review.ps1')
-
-Remove-Item $done -ErrorAction SilentlyContinue
-
-$runnerContent = @'
-param(
-  [Parameter(Mandatory=$true)]
-  [string]$Repo,
-
-  [Parameter(Mandatory=$true)]
-  [string]$Log,
-
-  [Parameter(Mandatory=$true)]
-  [string]$Done
-)
-
-Set-Location -LiteralPath $Repo
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_HTTP_PROXY)) {
-  $env:HTTP_PROXY = $env:OPENCLAW_HTTP_PROXY
-}
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_HTTPS_PROXY)) {
-  $env:HTTPS_PROXY = $env:OPENCLAW_HTTPS_PROXY
-}
-
-if (-not [string]::IsNullOrWhiteSpace($env:OPENCLAW_ALL_PROXY)) {
-  $env:ALL_PROXY = $env:OPENCLAW_ALL_PROXY
-}
-
-$codexExitCode = 0
-
-try {
-  & codex review *> $Log
-  $codexExitCode = $LASTEXITCODE
-} catch {
-  $_ | Out-File -FilePath $Log -Append -Encoding utf8
-  $codexExitCode = 1
-}
-
-Set-Content -LiteralPath $Done -Encoding ascii -Value ("exit=" + $codexExitCode)
-
-exit $codexExitCode
-'@
-
-Set-Content -LiteralPath $runner -Encoding utf8 -Value $runnerContent
-
-$p = Start-Process powershell.exe -ArgumentList @(
-  '-NoProfile',
-  '-ExecutionPolicy', 'Bypass',
-  '-File', $runner,
-  '-Repo', $repo,
-  '-Log', $log,
-  '-Done', $done
-) -PassThru
-
-Write-Output 'Codex review started in background.'
-Write-Output ('PID=' + $p.Id)
-Write-Output ('REPO=' + $repo)
-Write-Output ('LOG=' + $log)
-Write-Output ('DONE=' + $done)
-```
-
-If `codex review` needs a PR URL or diff target in this environment, OpenClaw should adapt the command while preserving the same background, log, done, and polling structure.
-
----
-
-## 11. Polling rule
-
-After starting a background Codex task, OpenClaw must poll the returned LOG and DONE paths.
-
-Do not hardcode paths such as:
-
-```powershell
-E:\leecode\.clawdbot\logs\<task_id>.done
-```
-
-Use the actual returned paths.
-
-Progress check:
-
-```powershell
-Test-Path $done
-Get-Content -LiteralPath $log -Tail 80
-```
-
-If the `.done` file exists, OpenClaw must read the log and summarize the final result.
-
-If the `.done` file does not exist but the log is still growing, the task is still running.
-
-If the log contains a final summary or final review comment, OpenClaw should inspect it.
-
-If the log contains errors such as:
-
-* `Reconnecting`
-* `tcp connect error`
-* `TimedOut`
-* `network error`
-
-OpenClaw should check proxy configuration before treating the result as a Codex model failure.
-
-OpenClaw must not treat node invoke timeout alone as Codex failure.
-
----
-
-## 12. Workspace pollution rule
-
-Codex temporary files should be stored under:
-
-```text
-.clawdbot/
-```
-
-Recommended `.gitignore` entry:
-
-```gitignore
-.clawdbot/
-codex_*.txt
-codex_*.log
-```
-
-OpenClaw must not treat ignored Codex temporary prompt, log, runner, or done files as real project changes.
-
----
-
-## 13. Ask Codex to implement the change
-
-OpenClaw must prepare a clear Codex prompt.
-
-The prompt should include:
-
-* task objective
-* repository context
-* constraints
-* files or areas to inspect, if known
-* expected validation commands, if known
-* instruction to avoid unrelated changes
-* instruction to report tests or checks run
-
-Codex should run appropriate implementation checks during its work, especially when a TDD or testing skill is available.
-
-Codex may run tests, builds, format checks, lint checks, or project-specific validation commands.
-
-OpenClaw still must inspect the final diff and validation result before committing.
-
----
-
-## 14. Inspect and validate the result
-
-After Codex finishes, OpenClaw must inspect the repository:
-
-```bash
-git status
-git diff
-```
-
-OpenClaw must verify that:
-
-* changed files match the requested task
-* no unrelated files were modified
-* temporary Codex files are ignored or excluded
-* Codex reported what checks it ran
-* Codex did not leave obvious broken state
-
-When applicable, OpenClaw should also independently run or re-run important validation commands, such as:
-
-```bash
-npm test
-npm run build
-pytest
-cmake --build build
-cargo test
-go test ./...
-```
-
-Use the project's actual validation commands when known.
-
-If Codex already ran validation successfully and OpenClaw chooses not to repeat it, OpenClaw must say that explicitly in the final summary.
-
-If no validation command is known or available, OpenClaw must say that explicitly in the final summary.
-
-OpenClaw must not treat a Codex task as valid only because Codex finished running.
-
-The diff and validation result must be inspected before committing.
-
----
-
-## 15. Commit the Codex changes
-
-If the changes are valid, OpenClaw must commit them.
-
-```bash
-git add .
-git commit -m "Update README documentation"
-```
-
-The commit message should be short and describe the actual change.
-
-Do not commit unrelated files.
-
-Do not commit temporary Codex files.
-
-After committing, OpenClaw should record the commit hash:
-
-```bash
-git rev-parse --short HEAD
-```
-
----
-
-## 16. Push the branch and create a pull request
-
-If the repository is connected to GitHub, OpenClaw should push the task branch and create a PR.
-
-```bash
-git push -u origin <branch-name>
-gh pr create --fill
-```
-
-If GitHub CLI is unavailable, authentication fails, or the repository has no remote, OpenClaw must report that clearly and continue with the local branch and commit summary.
-
-OpenClaw must not pretend a PR was created if push or `gh pr create` failed.
-
----
-
-## 17. Ask Codex to review the PR or branch diff
-
-After the PR is created, OpenClaw should invoke Codex review on the PR or branch diff.
-
-Codex review should check for:
-
-* correctness
-* regressions
-* style issues
-* incomplete implementation
-* risky changes
-* unrelated changes
-* missing tests or validation
-
-If PR review is unavailable, OpenClaw should ask Codex to review the local branch diff.
-
-Codex review must also be run through the background log and done-file pattern when it may exceed 120 seconds.
-
----
-
-## 18. Review findings require user approval before fixes
-
-If Codex review finds issues, OpenClaw must not automatically ask Codex to apply fixes.
-
-OpenClaw must first summarize the review findings for the user, including:
-
-* what Codex thinks is wrong
-* which files or areas may be affected
-* whether the issue appears to be correctness-related, style-related, test-related, or optional improvement
-* OpenClaw's recommendation on whether the fix should be applied
-
-Then OpenClaw must ask the user whether to proceed with the suggested fixes.
-
-Example:
-
-```text
-Codex review found 2 issues:
-
-1. Possible missing error handling in src/foo.cpp
-2. README example may be inconsistent with the new behavior
-
-Recommendation: apply the first fix, but treat the README change as optional.
-
-Should I ask Codex to fix these on the current branch?
-```
-
-Only after the user approves, OpenClaw may ask Codex to fix the issues on the same branch.
-
-After approved fixes are applied, OpenClaw must repeat:
-
-```bash
-git status
-git diff
-```
-
-OpenClaw must inspect the changes before committing.
-
-If the fixes are valid, OpenClaw may commit and push:
-
-```bash
-git add .
-git commit -m "<short fix message>"
-git push
-```
-
-Then OpenClaw should run Codex review again.
-
-This review-fix loop must continue only with user approval at each round, until:
-
-* Codex review result is acceptable
-* the user chooses to ignore some review comments
-* the user decides to stop
-* the task is blocked by tests, build failure, merge conflict, or unclear requirements
-
-OpenClaw must include any ignored review comments or unresolved risks in the final summary.
-
----
-
-## 19. Final summary
-
-OpenClaw must summarize:
+若要结束任务，还要汇总：
 
 * branch name
 * commit hash
-* PR link, if available
-* tests or checks run
-* whether validation was run by Codex, OpenClaw, or both
-* Codex review result
-* review issues fixed
-* review issues ignored by user, if any
-* unresolved risks
-* manual follow-up needed
+* PR 链接（若有）
+* tests / checks
+* 验证由 Codex、OpenClaw 还是双方执行
+* Codex review 结果
+* 已修复问题
+* 用户选择忽略的问题
+* 未解决风险
+* 手动后续事项
 
-The final summary must distinguish between:
+## 11. 常见失败模式
 
-* completed
-* completed locally but not pushed
-* PR created but review unresolved
-* blocked by dirty working tree
-* blocked by test/build failure
-* blocked by GitHub authentication or remote error
-* stopped because user did not approve review fixes
+| 问题 | 正确理解 |
+|------|----------|
+| `Shell wrapper payload was empty` | Windows exec 包装层构造失败，不是 Codex 失败 |
+| 远程 exec UI 中文乱码 | 可能只是显示层乱码，不等于 prompt 文件损坏 |
+| `type` 看起来乱码 | `type` 不是有效验证路径 |
+| `TIMEOUT: node invoke timed out` | 长任务被错误地阻塞执行，不是任务失败 |
+| `unexpected argument` / `input is not valid UTF-8` | 说明 prompt 被当成命令行参数或在 shell 层被破坏 |
+
+## 12. 模板位置
+
+完整模板已外移，避免正文过长：
+
+* [windows-node-templates.md](windows-node-templates.md)
+
+正文只保留规则；真正需要复制脚本时，去模板文件取用。
