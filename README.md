@@ -1,6 +1,6 @@
 # codex-git-workflow
 
-让 OpenClaw 能稳定调度 Windows 上的 Codex，把一句需求推进成一条完整研发链路：
+这是一个给 OpenClaw 使用的 **skill**，让它能稳定调度 Windows 上的 Codex，把一句需求推进成一条完整研发链路：
 
 **从写代码、跑检查、提交 commit，到推送分支、创建 PR、继续 review，一路打通。**
 
